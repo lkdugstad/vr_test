@@ -9,12 +9,45 @@
 
     <style>
       html, body { margin: 0; height: 100%; background: #05070d; overflow: hidden; }
-      #cardboard-btn {
-        position: fixed; right: 14px; bottom: 14px; z-index: 9999;
+      #cardboard-btn, #photo-btn {
+        position: fixed; bottom: 14px; z-index: 9999;
         font-family: system-ui, sans-serif; font-size: 15px; letter-spacing: 0.5px;
         color: #eaf2ff; background: rgba(18, 50, 92, 0.85);
         border: 1px solid #7fb2e8; border-radius: 9px; padding: 11px 18px;
         box-shadow: 0 0 18px rgba(60, 150, 255, 0.45);
+        cursor: pointer;
+      }
+      #cardboard-btn { right: 14px; }
+      #photo-btn { left: 14px; }
+      #align-btn { left: 50%; transform: translateX(-50%); display: none; }
+      body.pano-active #align-btn { display: block; }
+      body.vr-active #photo-btn, body.vr-active #align-btn, body.vr-active #align-panel { display: none !important; }
+      #align-btn {
+        position: fixed; bottom: 14px; z-index: 9999;
+        font-family: system-ui, sans-serif; font-size: 15px;
+        color: #eaf2ff; background: rgba(18, 50, 92, 0.85);
+        border: 1px solid #7fb2e8; border-radius: 9px; padding: 11px 14px; cursor: pointer;
+      }
+      #align-panel {
+        position: fixed; left: 50%; bottom: 70px; transform: translateX(-50%); z-index: 9999;
+        width: min(340px, calc(100vw - 28px)); box-sizing: border-box;
+        font-family: system-ui, sans-serif; font-size: 14px; color: #eaf2ff;
+        background: rgba(10, 28, 52, 0.92); border: 1px solid #7fb2e8; border-radius: 10px;
+        padding: 12px 14px; display: none;
+      }
+      #align-panel.open { display: block; }
+      #align-panel label { display: grid; grid-template-columns: 70px 1fr 44px; align-items: center; gap: 8px; margin: 6px 0; }
+      #align-panel input[type=range] { width: 100%; }
+      #align-panel output { text-align: right; font-variant-numeric: tabular-nums; }
+      #align-panel button {
+        margin-top: 6px; font: inherit; color: #eaf2ff; background: #12325c;
+        border: 1px solid #7fb2e8; border-radius: 7px; padding: 6px 12px;
+      }
+      #pano-status {
+        position: fixed; left: 50%; top: 14px; transform: translateX(-50%); z-index: 9999;
+        font-family: system-ui, sans-serif; font-size: 14px; color: #eaf2ff;
+        background: rgba(18, 50, 92, 0.85); border-radius: 8px; padding: 8px 14px;
+        display: none;
       }
       body.vr-active::after {
         content: ""; position: fixed; top: 0; bottom: 0; left: 50%; width: 1px;
@@ -72,6 +105,7 @@
       function disposeDeep(obj) {
         // Texturen NICHT freigeben: glowTexture() ist gecacht und wird von
         // mehreren Szenen geteilt. Geometrie/Material reichen fuers Aufraeumen.
+        // (Die 360-Foto-Textur wird separat in setPanoTexture() verwaltet.)
         obj.traverse((o) => {
           if (o.geometry) o.geometry.dispose();
           if (o.material) {
@@ -81,9 +115,210 @@
         });
       }
 
+      // ===================== 360-Foto (Panorama) ==========================
+      // Zwei Arten von Fotos werden unterstuetzt:
+      //  - "equirect":    fertiges 360°-Bild (2:1), z. B. aus einem Export
+      //  - "dualfisheye": rohe .insp-Datei der Insta360 (zwei Fischaugen nebeneinander).
+      //                   Wird live im Grafik-Shader zusammengesetzt – komplett lokal.
+      //
+      // Maximale Breite der Textur. 8192 = gute Schaerfe; falls das Handy
+      // abstuerzt oder schwarz bleibt, auf 4096 reduzieren.
+      const MAX_PANO = 8192;
+      let panoTexture = null;
+      let panoMode = "equirect";
+      let panoMesh = null;
+
+      // Linsen-Kalibrierung fuer die Insta360 X4 Air, ermittelt aus einer
+      // Beispielaufnahme (Abgleich markanter Punkte in der Ueberlappungszone).
+      // Werte sind relativ zur Bildgroesse -> gilt fuer jede Aufloesung.
+      const LENS = {
+        c1: [0.247226, 0.509287],   // Mitte vordere Linse (u, v von oben)
+        c2: [0.754258, 0.510275],   // Mitte hintere Linse
+        r: 0.490417,                // Kreisradius / Bildhoehe
+        a1: 0.6956724,              // Linsenkurve: rho = a1*theta + a3*theta^3
+        a3: -0.0404531,
+        // Rotation hintere Linse relativ zur vorderen (Zeilen)
+        R2: [
+          0.9995309, 0.0163163, 0.0259195,
+         -0.0167313, 0.9997339, 0.0158787,
+         -0.0256535,-0.0163050, 0.9995379,
+        ],
+        blendDeg: 3,                // weiche Naht-Ueberblendung
+      };
+
+      // Ausrichtung (vom Nutzer einstellbar, wird im Browser gemerkt)
+      const VIEW_DEFAULT = { yaw: 0, pitch: 0, roll: 0, fov: 0 };
+      let view = { ...VIEW_DEFAULT };
+      try { Object.assign(view, JSON.parse(localStorage.getItem("panoView") || "{}")); } catch (e) {}
+      function saveView() { try { localStorage.setItem("panoView", JSON.stringify(view)); } catch (e) {} }
+
+      function loadImage(src) {
+        return new Promise((resolve, reject) => {
+          const img = new Image();
+          img.crossOrigin = "anonymous";
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error("Bild konnte nicht geladen werden: " + src));
+          img.src = src;
+        });
+      }
+
+      function makePanoTexture(img, renderer) {
+        const maxTex = Math.min(MAX_PANO, renderer.capabilities.maxTextureSize);
+        let w = img.naturalWidth, h = img.naturalHeight, source = img;
+        if (w > maxTex) {
+          // Verkleinern. iOS erlaubt Canvas nur bis ~16,7 Mio. Pixel.
+          const s = Math.min(maxTex / w, Math.sqrt(16000000 / (w * h)));
+          w = Math.floor(w * s); h = Math.floor(h * s);
+          const c = document.createElement("canvas");
+          c.width = w; c.height = h;
+          c.getContext("2d").drawImage(img, 0, 0, w, h);
+          source = c;
+        }
+        const tex = new THREE.Texture(source);
+        // equirect: normales Material mit Farbmanagement.
+        // dualfisheye: eigener Shader reicht die sRGB-Werte direkt durch.
+        tex.colorSpace = panoMode === "equirect" ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.magFilter = THREE.LinearFilter;
+        tex.minFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
+        tex.needsUpdate = true;
+        return tex;
+      }
+
+      function setPanoTexture(tex) {
+        if (panoTexture) panoTexture.dispose();
+        panoTexture = tex;
+      }
+
+      function showStatus(msg, ms = 2500) {
+        const el = document.getElementById("pano-status");
+        if (!el) return;
+        el.textContent = msg;
+        el.style.display = msg ? "block" : "none";
+        clearTimeout(showStatus._t);
+        if (msg && ms) showStatus._t = setTimeout(() => (el.style.display = "none"), ms);
+      }
+
+      async function openPano(src, mode) {
+        const sceneEl = document.querySelector("a-scene");
+        showStatus(mode === "dualfisheye" ? "Setze 360-Foto zusammen …" : "Lade 360-Foto …", 0);
+        try {
+          const img = await loadImage(src);
+          panoMode = mode;
+          if (Math.abs(img.naturalWidth / img.naturalHeight - 2) > 0.05) {
+            showStatus("Hinweis: Bild ist nicht 2:1 – evtl. kein 360°-Foto", 4000);
+          } else {
+            showStatus("");
+          }
+          setPanoTexture(makePanoTexture(img, sceneEl.renderer));
+          if (window.SCENES_MGR) window.SCENES_MGR.load("pano");
+        } catch (err) {
+          console.error(err);
+          showStatus("Fehler beim Laden des Fotos", 4000);
+        }
+      }
+
       // ===================== Szenen-Definitionen ==========================
       // Jede build()-Funktion fuellt den Manager (m) mit THREE-Objekten
       // (m.add) und optionalen Update-Funktionen (m.onUpdate).
+
+      // --- 0) 360-Foto ----------------------------------------------------
+      const FISHEYE_VERT = `
+        varying vec3 vDir;
+        void main() {
+          vDir = position;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`;
+
+      // Fuer jede Blickrichtung: Pixel in beiden Fischaugen suchen und an
+      // der Naht (gleicher Winkel zu beiden Linsenachsen) weich ueberblenden.
+      const FISHEYE_FRAG = `
+        precision highp float;
+        uniform sampler2D uTex;
+        uniform vec2 uC1, uC2;
+        uniform float uR, uAspect, uA1, uA3, uBlend;
+        uniform mat3 uR2T;
+        varying vec3 vDir;
+
+        vec2 lensUV(vec3 v, vec2 c, out float th) {
+          th = acos(clamp(v.z, -1.0, 1.0));
+          float r = uR * (uA1 * th + uA3 * th * th * th);   // in Bildhoehen
+          float n = length(v.xy);
+          vec2 dir = n > 1e-6 ? v.xy / n : vec2(0.0);
+          float u  = c.x + r * dir.x / uAspect;
+          float vt = c.y - r * dir.y;                        // von oben gemessen
+          return vec2(u, 1.0 - vt);
+        }
+
+        void main() {
+          vec3 d = normalize(vDir);
+          d.z = -d.z;                       // three.js schaut nach -Z, Linse 1 nach +Z
+          float t1, t2;
+          vec2 uv1 = lensUV(d, uC1, t1);
+          vec3 v2 = uR2T * d;
+          v2 = vec3(-v2.x, v2.y, -v2.z);    // hintere Linse schaut in Gegenrichtung
+          vec2 uv2 = lensUV(v2, uC2, t2);
+          float w = clamp((t2 - t1) / (2.0 * uBlend) + 0.5, 0.0, 1.0);
+          vec3 a = texture2D(uTex, uv1).rgb;
+          vec3 b = texture2D(uTex, uv2).rgb;
+          gl_FragColor = vec4(mix(b, a, w), 1.0);
+        }`;
+
+      function fisheyeMaterial(tex) {
+        const img = tex.image;
+        const m = new THREE.Matrix3().set(...LENS.R2).transpose();
+        return new THREE.ShaderMaterial({
+          uniforms: {
+            uTex: { value: tex },
+            uC1: { value: new THREE.Vector2(...LENS.c1) },
+            uC2: { value: new THREE.Vector2(...LENS.c2) },
+            uR: { value: LENS.r },
+            uAspect: { value: img.width / img.height },
+            uA1: { value: LENS.a1 * (1 + view.fov / 100) },
+            uA3: { value: LENS.a3 * (1 + view.fov / 100) },
+            uBlend: { value: THREE.MathUtils.degToRad(LENS.blendDeg) },
+            uR2T: { value: m },
+          },
+          vertexShader: FISHEYE_VERT,
+          fragmentShader: FISHEYE_FRAG,
+          side: THREE.BackSide,
+          depthWrite: false,
+        });
+      }
+
+      function applyView() {
+        if (!panoMesh) return;
+        const D = THREE.MathUtils.degToRad;
+        const baseYaw = panoMode === "equirect" ? -Math.PI / 2 : 0;
+        panoMesh.rotation.set(D(view.pitch), baseYaw + D(view.yaw), D(view.roll), "YXZ");
+        const u = panoMesh.material.uniforms;
+        if (u) {
+          u.uA1.value = LENS.a1 * (1 + view.fov / 100);
+          u.uA3.value = LENS.a3 * (1 + view.fov / 100);
+        }
+      }
+
+      function buildPano(m) {
+        if (!panoTexture) {
+          // Noch kein Foto geladen -> ruhiger Platzhalter
+          m.add(starfield(900, 22, 60, "#7fb2e8", 0.12));
+          showStatus("Noch kein 360-Foto geladen – Button unten links", 4000);
+          return;
+        }
+        let sphere;
+        if (panoMode === "dualfisheye") {
+          sphere = new THREE.Mesh(new THREE.SphereGeometry(50, 96, 64), fisheyeMaterial(panoTexture));
+        } else {
+          const geo = new THREE.SphereGeometry(50, 96, 64);
+          geo.scale(-1, 1, 1); // Innenseite sichtbar machen
+          sphere = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: panoTexture, fog: false }));
+        }
+        sphere.position.set(0, 1.6, 0);   // Augenhoehe
+        m.add(sphere);
+        panoMesh = sphere;
+        applyView();
+      }
 
       // --- 1) Holo-Graph (Iron-Man-Atom) ---------------------------------
       function buildHolograph(m) {
@@ -353,6 +588,7 @@
       }
 
       const SCENES = {
+        pano:      { label: "360-Foto",   bg: "#000000", fog: "type: exponential; density: 0", build: buildPano },
         holograph: { label: "Holo-Graph", bg: "#05070D", fog: "type: exponential; density: 0", build: buildHolograph },
         kosmos:    { label: "Kosmos",     bg: "#02030a", fog: "type: exponential; density: 0", build: buildKosmos },
         ozean:     { label: "Ozean",      bg: "#06303a", fog: "type: exponential; color: #06303a; density: 0.055", build: buildOzean },
@@ -373,6 +609,7 @@
         clearScene() {
           this.objects.forEach((o) => { this.root.remove(o); disposeDeep(o); });
           this.objects = []; this.updaters = [];
+          panoMesh = null;
         },
         load(name) {
           const cfg = SCENES[name];
@@ -382,6 +619,8 @@
           this.el.setAttribute("fog", cfg.fog);
           cfg.build(this);
           this.current = name;
+          document.body.classList.toggle("pano-active", !!panoMesh);
+          if (!panoMesh) document.getElementById("align-panel")?.classList.remove("open");
         },
         tick(t, dt) { for (const f of this.updaters) f(t, dt); },
       });
@@ -450,6 +689,7 @@
 
           this.sub = null;
           this.items = [
+            ["360-Foto", () => this.go("pano")],
             ["Holo-Graph", () => this.go("holograph")],
             ["Kosmos", () => this.go("kosmos")],
             ["Ozean", () => this.go("ozean")],
@@ -469,7 +709,7 @@
           this.open = want;
           if (this.open) {
             this.sub = document.createElement("a-entity");
-            const arc = THREE.MathUtils.degToRad(230);
+            const arc = THREE.MathUtils.degToRad(250);
             const n = this.items.length;
             this.items.forEach(([label, fn], i) => {
               const b = this.makeButton(label, fn);
@@ -502,11 +742,75 @@
           return btn;
         },
       });
+
+      // ===================== Foto-Auswahl & ?pano=-Parameter ==============
+      document.addEventListener("DOMContentLoaded", () => {
+        const sceneEl = document.querySelector("a-scene");
+        const input = document.getElementById("pano-input");
+
+        // Foto direkt waehlen (Fotomediathek / Dateien). Es wird nichts hochgeladen.
+        input.addEventListener("change", () => {
+          const file = input.files && input.files[0];
+          input.value = ""; // gleiche Datei erneut waehlbar
+          if (!file) return;
+          if (/\.insv$/i.test(file.name)) {
+            showStatus(".insv (Video) wird noch nicht unterstuetzt – bitte ein .insp-Foto", 5000);
+            return;
+          }
+          const mode = /\.insp$/i.test(file.name) ? "dualfisheye" : "equirect";
+          // .insp ist intern ein JPEG – Typ setzen, damit jeder Browser es dekodiert
+          const blob = mode === "dualfisheye" ? new Blob([file], { type: "image/jpeg" }) : file;
+          const url = URL.createObjectURL(blob);
+          openPano(url, mode).finally(() => URL.revokeObjectURL(url));
+        });
+
+        // Ausrichten-Panel
+        const panel = document.getElementById("align-panel");
+        document.getElementById("align-btn").addEventListener("click", () => panel.classList.toggle("open"));
+        const sliders = ["yaw", "pitch", "roll", "fov"];
+        const syncSliders = () => sliders.forEach((k) => {
+          const el = document.getElementById("s-" + k);
+          el.value = view[k];
+          el.nextElementSibling.textContent = (k === "fov" ? (view[k] > 0 ? "+" : "") + view[k] + "%" : view[k] + "°");
+        });
+        sliders.forEach((k) => {
+          document.getElementById("s-" + k).addEventListener("input", (e) => {
+            view[k] = parseFloat(e.target.value);
+            syncSliders(); applyView(); saveView();
+          });
+        });
+        document.getElementById("s-reset").addEventListener("click", () => {
+          view = { ...VIEW_DEFAULT }; syncSliders(); applyView(); saveView();
+        });
+        syncSliders();
+
+        // Optional: Foto per URL laden, z. B. ...?pano=fotos/strand.jpg (oder .insp)
+        const src = new URLSearchParams(location.search).get("pano");
+        if (src) {
+          const mode = /\.insp$/i.test(src) ? "dualfisheye" : "equirect";
+          const start = () => openPano(src, mode);
+          if (sceneEl.hasLoaded) start();
+          else sceneEl.addEventListener("loaded", start, { once: true });
+        }
+      });
     </script>
   </head>
 
   <body>
+    <!-- kein accept-Filter: iOS liesse .insp sonst nicht auswaehlen -->
+    <label id="photo-btn">📷 360-Foto
+      <input id="pano-input" type="file" hidden />
+    </label>
+    <button id="align-btn">⚙ Ausrichten</button>
+    <div id="align-panel">
+      <label>Drehen <input type="range" id="s-yaw" min="-180" max="180" step="1" /><output></output></label>
+      <label>Neigen <input type="range" id="s-pitch" min="-30" max="30" step="0.5" /><output></output></label>
+      <label>Kippen <input type="range" id="s-roll" min="-30" max="30" step="0.5" /><output></output></label>
+      <label>Naht <input type="range" id="s-fov" min="-3" max="3" step="0.1" /><output></output></label>
+      <button id="s-reset">Zurücksetzen</button>
+    </div>
     <button id="cardboard-btn">⛶ Cardboard</button>
+    <div id="pano-status"></div>
 
     <a-scene
       background="color: #05070D"
